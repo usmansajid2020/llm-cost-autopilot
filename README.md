@@ -24,6 +24,7 @@ Requires Python 3.10+. No third-party dependencies.
 ```bash
 python3 -m llm_cost_autopilot demo
 python3 -m llm_cost_autopilot eval
+python3 -m llm_cost_autopilot eval --format json --max-quality-drop 10 --min-savings 50
 python3 -m llm_cost_autopilot classify "Write a Python function to parse a CSV file"
 python3 -m llm_cost_autopilot tiers
 ```
@@ -66,6 +67,26 @@ three-fifths of the simulated cost on the eval set while giving up
 under-routes (a SQL query sent to the standard tier, an email draft sent
 to economy). Tightening the routing table trades some saving back for
 quality, and the eval makes that trade measurable before it ships.
+
+## Quality gate in CI
+
+`eval` doubles as a CI gate so a routing change cannot silently trade
+away too much quality or stop saving money:
+
+```bash
+# Fail the build if routed quality falls more than 10 points below
+# always-premium, or the saving drops under 50%.
+python3 -m llm_cost_autopilot eval --max-quality-drop 10 --min-savings 50
+```
+
+Both thresholds are optional and independent. When a threshold is
+breached the command prints the reason to stderr and exits with status
+1 (invalid threshold values exit with status 2, as usual for argparse).
+`--format json` emits the per-case results, summary, and gate outcome
+as JSON on stdout — gate failures still go to stderr, so stdout stays
+parseable for dashboards and trend tracking. The same check is
+available in code as `check_quality_gate(report, ...)` in
+`llm_cost_autopilot.evals`.
 
 ## Architecture
 
