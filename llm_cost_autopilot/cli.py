@@ -3,7 +3,9 @@
 Subcommands:
   demo      run the demo workload and print cost, cache, budget, and
             quality-guard reports
-  eval      run only the quality guard evaluation
+  eval      run only the quality guard evaluation; supports JSON
+            output and CI gate thresholds (--max-quality-drop,
+            --min-savings) that exit non-zero when breached
   classify  show the complexity classification for one prompt
   tiers     list model tiers and demo pricing
 
@@ -14,12 +16,18 @@ they are simulation results, not measurements of any real model.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 from .budgets import BudgetExceeded, BudgetManager
 from .cache import ResponseCache
 from .classifier import classify
-from .evals import DEMO_WORKLOAD, run_quality_eval, summarise_results
+from .evals import (
+    DEMO_WORKLOAD,
+    check_quality_gate,
+    run_quality_eval,
+    summarise_results,
+)
 from .providers import TIERS, TIER_ORDER
 from .router import Gateway
 
@@ -60,24 +68,45 @@ def cmd_classify(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_eval(_args: argparse.Namespace) -> int:
+def cmd_eval(args: argparse.Namespace) -> int:
     report = run_quality_eval()
-    print(f"{'case':<18} {'routed tier':<12} {'routed':>7} {'premium':>8}")
-    for case in report.cases:
-        print(
-            f"{case.case.id:<18} {case.routed_tier:<12} "
-            f"{case.routed_score:>7.2f} {case.premium_score:>8.2f}"
-        )
-    print()
-    print(f"Routed quality:   {report.routed_quality:.1%}")
-    print(f"Premium quality:  {report.premium_quality:.1%}")
-    print(f"Quality delta:    {report.quality_delta_points:+.1f} points")
-    print(f"Routed cost:      {_money(report.routed_cost_usd)}")
-    print(f"Premium cost:     {_money(report.premium_cost_usd)}")
-    print(f"Eval cost saving: {report.savings_pct:.1f}%")
-    print()
-    print(DISCLAIMER)
-    return 0
+    gate = check_quality_gate(
+        report,
+        max_quality_drop_points=args.max_quality_drop,
+        min_savings_pct=args.min_savings,
+    )
+    if args.format == "json":
+        # Gate failures go to stderr so stdout stays parseable JSON.
+        print(json.dumps(
+            {
+                "simulation": True,
+                "note": DISCLAIMER,
+                **report.to_dict(),
+                "gate": gate.to_dict(),
+            },
+            indent=2,
+        ))
+    else:
+        print(f"{'case':<18} {'routed tier':<12} {'routed':>7} {'premium':>8}")
+        for case in report.cases:
+            print(
+                f"{case.case.id:<18} {case.routed_tier:<12} "
+                f"{case.routed_score:>7.2f} {case.premium_score:>8.2f}"
+            )
+        print()
+        print(f"Routed quality:   {report.routed_quality:.1%}")
+        print(f"Premium quality:  {report.premium_quality:.1%}")
+        print(f"Quality delta:    {report.quality_delta_points:+.1f} points")
+        print(f"Routed cost:      {_money(report.routed_cost_usd)}")
+        print(f"Premium cost:     {_money(report.premium_cost_usd)}")
+        print(f"Eval cost saving: {report.savings_pct:.1f}%")
+        if args.max_quality_drop is not None or args.min_savings is not None:
+            print(f"Quality gate:     {'passed' if gate.passed else 'FAILED'}")
+        print()
+        print(DISCLAIMER)
+    for failure in gate.failures:
+        print(f"Quality gate failed: {failure}", file=sys.stderr)
+    return 0 if gate.passed else 1
 
 
 def cmd_demo(_args: argparse.Namespace) -> int:
@@ -170,6 +199,23 @@ def cmd_demo(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _non_negative_float(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number")
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return number
+
+
+def _percentage(value: str) -> float:
+    number = _non_negative_float(value)
+    if number > 100:
+        raise argparse.ArgumentTypeError("must be between 0 and 100")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="llm-cost-autopilot",
@@ -179,9 +225,24 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("demo", help="run the demo workload").set_defaults(
         func=cmd_demo
     )
-    subparsers.add_parser("eval", help="run the quality guard eval").set_defaults(
-        func=cmd_eval
+    eval_parser = subparsers.add_parser(
+        "eval", help="run the quality guard eval"
     )
+    eval_parser.add_argument(
+        "--format", choices=("text", "json"), default="text",
+        help="output format (default: text)",
+    )
+    eval_parser.add_argument(
+        "--max-quality-drop", type=_non_negative_float, metavar="POINTS",
+        help="fail (exit 1) if routed quality falls more than POINTS "
+             "percentage points below always-premium",
+    )
+    eval_parser.add_argument(
+        "--min-savings", type=_percentage, metavar="PCT",
+        help="fail (exit 1) if the cost saving versus always-premium "
+             "is below PCT percent",
+    )
+    eval_parser.set_defaults(func=cmd_eval)
     classify_parser = subparsers.add_parser(
         "classify", help="classify one prompt"
     )

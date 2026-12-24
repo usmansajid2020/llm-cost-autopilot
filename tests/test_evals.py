@@ -2,6 +2,10 @@ import unittest
 
 from llm_cost_autopilot.classifier import Classification, Complexity
 from llm_cost_autopilot.evals import (
+    EvalCase,
+    EvalCaseResult,
+    QualityReport,
+    check_quality_gate,
     run_quality_eval,
     score_answer,
     summarise_results,
@@ -74,6 +78,70 @@ class TestQualityEval(unittest.TestCase):
         self.assertEqual(first.routed_quality, second.routed_quality)
         self.assertEqual(first.premium_quality, second.premium_quality)
         self.assertEqual(first.routed_cost_usd, second.routed_cost_usd)
+
+
+def fake_report(routed_score, premium_score, routed_cost, premium_cost):
+    case = EvalCase("case", "prompt", ("kw",), 0.5)
+    return QualityReport(cases=[EvalCaseResult(
+        case=case, routed_tier="economy",
+        routed_score=routed_score, premium_score=premium_score,
+        routed_cost_usd=routed_cost, premium_cost_usd=premium_cost,
+    )])
+
+
+class TestQualityGate(unittest.TestCase):
+    def test_no_thresholds_passes(self):
+        gate = check_quality_gate(fake_report(0.5, 1.0, 0.9, 1.0))
+        self.assertTrue(gate.passed)
+        self.assertEqual(gate.failures, [])
+
+    def test_drop_within_limit_passes(self):
+        # Delta is -10 points; a 10-point limit allows it exactly.
+        gate = check_quality_gate(
+            fake_report(0.8, 0.9, 0.4, 1.0), max_quality_drop_points=10
+        )
+        self.assertTrue(gate.passed)
+
+    def test_drop_beyond_limit_fails(self):
+        gate = check_quality_gate(
+            fake_report(0.8, 0.9, 0.4, 1.0), max_quality_drop_points=5
+        )
+        self.assertFalse(gate.passed)
+        self.assertIn("allowed drop of 5.0", gate.failures[0])
+
+    def test_routed_better_than_premium_passes_zero_limit(self):
+        gate = check_quality_gate(
+            fake_report(0.95, 0.9, 0.4, 1.0), max_quality_drop_points=0
+        )
+        self.assertTrue(gate.passed)
+
+    def test_savings_below_minimum_fails(self):
+        gate = check_quality_gate(
+            fake_report(0.9, 0.9, 0.8, 1.0), min_savings_pct=50
+        )
+        self.assertFalse(gate.passed)
+        self.assertIn("below the required minimum of 50.0%", gate.failures[0])
+
+    def test_both_thresholds_can_fail_together(self):
+        gate = check_quality_gate(
+            fake_report(0.5, 1.0, 0.9, 1.0),
+            max_quality_drop_points=10, min_savings_pct=50,
+        )
+        self.assertEqual(len(gate.failures), 2)
+
+    def test_invalid_thresholds_rejected(self):
+        report = fake_report(0.9, 0.9, 0.4, 1.0)
+        with self.assertRaises(ValueError):
+            check_quality_gate(report, max_quality_drop_points=-1)
+        with self.assertRaises(ValueError):
+            check_quality_gate(report, min_savings_pct=101)
+
+    def test_report_to_dict_shape(self):
+        data = fake_report(0.8, 0.9, 0.4, 1.0).to_dict()
+        self.assertEqual(data["quality_delta_points"], -10.0)
+        self.assertEqual(data["savings_pct"], 60.0)
+        self.assertEqual(data["cases"][0]["id"], "case")
+        self.assertEqual(data["cases"][0]["routed_tier"], "economy")
 
 
 if __name__ == "__main__":

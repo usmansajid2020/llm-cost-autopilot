@@ -131,6 +131,91 @@ class QualityReport:
             return 0.0
         return (1 - self.routed_cost_usd / self.premium_cost_usd) * 100
 
+    def to_dict(self) -> dict:
+        """Machine-readable summary plus per-case results."""
+        return {
+            "cases": [
+                {
+                    "id": case.case.id,
+                    "routed_tier": case.routed_tier,
+                    "routed_score": round(case.routed_score, 4),
+                    "premium_score": round(case.premium_score, 4),
+                    "routed_cost_usd": round(case.routed_cost_usd, 6),
+                    "premium_cost_usd": round(case.premium_cost_usd, 6),
+                }
+                for case in self.cases
+            ],
+            "routed_quality": round(self.routed_quality, 4),
+            "premium_quality": round(self.premium_quality, 4),
+            "quality_delta_points": round(self.quality_delta_points, 2),
+            "routed_cost_usd": round(self.routed_cost_usd, 6),
+            "premium_cost_usd": round(self.premium_cost_usd, 6),
+            "savings_pct": round(self.savings_pct, 2),
+        }
+
+
+@dataclass
+class QualityGateResult:
+    """Outcome of checking a quality report against gate thresholds."""
+
+    failures: list[str]
+    max_quality_drop_points: float | None = None
+    min_savings_pct: float | None = None
+
+    @property
+    def passed(self) -> bool:
+        return not self.failures
+
+    def to_dict(self) -> dict:
+        return {
+            "passed": self.passed,
+            "max_quality_drop_points": self.max_quality_drop_points,
+            "min_savings_pct": self.min_savings_pct,
+            "failures": list(self.failures),
+        }
+
+
+def check_quality_gate(
+    report: QualityReport,
+    *,
+    max_quality_drop_points: float | None = None,
+    min_savings_pct: float | None = None,
+) -> QualityGateResult:
+    """Check routed quality and savings against optional thresholds.
+
+    ``max_quality_drop_points`` is how far routed quality may fall
+    below the always-premium baseline, in percentage points (a delta
+    of -8.3 points needs a limit of at least 8.3 to pass).
+    ``min_savings_pct`` is the minimum cost saving versus premium.
+    Either threshold may be omitted; with neither, the gate passes.
+    Intended for CI: fail the build when a routing change trades away
+    too much quality or stops saving money.
+    """
+    if max_quality_drop_points is not None and max_quality_drop_points < 0:
+        raise ValueError("max_quality_drop_points must be >= 0")
+    if min_savings_pct is not None and not 0 <= min_savings_pct <= 100:
+        raise ValueError("min_savings_pct must be between 0 and 100")
+
+    failures = []
+    if max_quality_drop_points is not None:
+        drop = -report.quality_delta_points
+        if drop > max_quality_drop_points:
+            failures.append(
+                f"quality delta {report.quality_delta_points:+.1f} points "
+                f"exceeds the allowed drop of "
+                f"{max_quality_drop_points:.1f} points"
+            )
+    if min_savings_pct is not None and report.savings_pct < min_savings_pct:
+        failures.append(
+            f"cost saving {report.savings_pct:.1f}% is below the "
+            f"required minimum of {min_savings_pct:.1f}%"
+        )
+    return QualityGateResult(
+        failures=failures,
+        max_quality_drop_points=max_quality_drop_points,
+        min_savings_pct=min_savings_pct,
+    )
+
 
 def run_quality_eval(cases: Sequence[EvalCase] = EVAL_SET) -> QualityReport:
     """Score routed vs always-premium answers on the evaluation set.
