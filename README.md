@@ -27,6 +27,8 @@ python3 -m llm_cost_autopilot eval
 python3 -m llm_cost_autopilot eval --format json --max-quality-drop 10 --min-savings 50
 python3 -m llm_cost_autopilot classify "Write a Python function to parse a CSV file"
 python3 -m llm_cost_autopilot tiers
+python3 -m llm_cost_autopilot prices init --output prices.json
+python3 -m llm_cost_autopilot demo --prices prices.json
 ```
 
 Run the tests:
@@ -103,7 +105,8 @@ request ──> classify ──> cache lookup ──hit──> cached answer (co
 | Component | Module | Responsibility |
 |---|---|---|
 | Classifier | `classifier.py` | Heuristic complexity score (length, code/maths/reasoning keywords, multi-part structure) with auditable reasons |
-| Providers | `providers.py` | Model tiers with per-token demo prices; deterministic simulated answers whose quality varies by tier and task difficulty |
+| Providers | `providers.py` | Model tiers; deterministic simulated answers whose quality varies by tier and task difficulty |
+| Pricing | `pricing.py` | Configurable per-model price tables (JSON, partial overrides over demo pricing, cached-input prices, strict validation) |
 | Cache | `cache.py` | Exact match on the normalised prompt plus token-set Jaccard similarity; prompts with different numbers never similarity-match |
 | Budgets | `budgets.py` | Per-team spend limits with `reject` or `downgrade` enforcement |
 | Gateway | `router.py` | Orchestrates classify → cache → budget → provider; records actual cost and the always-premium counterfactual per request |
@@ -120,6 +123,54 @@ request ──> classify ──> cache lookup ──hit──> cached answer (co
 Prices are demo pricing in the range of published small / mid-size /
 frontier model prices; they do not correspond to a specific vendor model.
 The routing table is configurable per complexity level.
+
+### Configurable price tables
+
+Plug in the prices you actually pay instead of the demo pricing. A
+price table is a JSON file; every field is optional and missing tiers
+or fields fall back to the bundled demo values, so repricing one model
+is a three-line file:
+
+```json
+{
+  "tiers": {
+    "economy": {
+      "model": "my-small-model",
+      "input_per_million": 0.15,
+      "output_per_million": 0.60,
+      "cached_input_per_million": 0.075
+    },
+    "premium": {"input_per_million": 3.00, "output_per_million": 15.00}
+  }
+}
+```
+
+Per tier you can set `model`, `input_per_million`,
+`output_per_million`, `cached_input_per_million` (discounted price
+for cached input tokens; omit it and cached input bills at the normal
+input price), `quality` (0-1, used by the demo provider simulation),
+and `description`. All prices are USD per million tokens. Unknown
+tiers or fields are rejected, so a typo fails loudly instead of
+silently keeping demo prices; negative or non-finite prices are
+rejected too.
+
+```bash
+python3 -m llm_cost_autopilot prices init --output prices.json  # editable example
+python3 -m llm_cost_autopilot prices validate --prices prices.json
+python3 -m llm_cost_autopilot prices show --prices prices.json --format json
+python3 -m llm_cost_autopilot demo --prices prices.json
+python3 -m llm_cost_autopilot eval --prices prices.json --min-savings 50
+python3 -m llm_cost_autopilot tiers --prices prices.json
+```
+
+`prices init` refuses to overwrite an existing file without `--force`.
+An invalid price file exits with status 2 and a clear error. A fuller
+example lives in `examples/prices.example.json`. In code:
+`load_price_table(path)` / `price_table_from_dict(data)` in
+`llm_cost_autopilot.pricing`, then pass the result as
+`Gateway(price_table=...)` or `run_quality_eval(price_table=...)`;
+cost accounting, budget estimates, the always-premium counterfactual,
+and the quality-gate savings all use your prices.
 
 ### Library use
 

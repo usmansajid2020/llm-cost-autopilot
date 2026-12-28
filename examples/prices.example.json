@@ -1,0 +1,28 @@
+{
+  "tiers": {
+    "economy": {
+      "cached_input_per_million": 0.075,
+      "description": "Small fast model for lookups, extraction, and short answers",
+      "input_per_million": 0.15,
+      "model": "my-small-model",
+      "output_per_million": 0.6,
+      "quality": 0.55
+    },
+    "premium": {
+      "cached_input_per_million": 1.5,
+      "description": "Frontier model for hard reasoning and complex code",
+      "input_per_million": 3.0,
+      "model": "my-frontier-model",
+      "output_per_million": 15.0,
+      "quality": 0.95
+    },
+    "standard": {
+      "cached_input_per_million": 0.4,
+      "description": "Mid-size model for explanations, summaries, and routine code",
+      "input_per_million": 0.8,
+      "model": "my-mid-model",
+      "output_per_million": 2.4,
+      "quality": 0.78
+    }
+  }
+}

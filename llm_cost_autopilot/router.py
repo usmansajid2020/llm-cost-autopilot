@@ -14,7 +14,8 @@ from dataclasses import dataclass, field
 from .budgets import BudgetExceeded, BudgetManager
 from .cache import ResponseCache
 from .classifier import Classification, Complexity, classify
-from .providers import TIERS, TIER_ORDER, DemoProvider, cost_usd, default_providers, estimate_tokens
+from .pricing import PriceTable, default_price_table
+from .providers import TIER_ORDER, DemoProvider, cost_usd, default_providers, estimate_tokens
 
 # Expected output length per complexity level, used only for the
 # pre-call budget estimate. Deliberately generous so enforcement is
@@ -40,7 +41,7 @@ class RoutingTable:
         if mapping:
             self.mapping.update(mapping)
         for level, tier_name in self.mapping.items():
-            if tier_name not in TIERS:
+            if tier_name not in TIER_ORDER:
                 raise ValueError(f"unknown tier {tier_name!r} for {level.value}")
 
     def tier_for(self, level: Complexity) -> str:
@@ -74,12 +75,17 @@ class Gateway:
     routing: RoutingTable = field(default_factory=RoutingTable)
     cache: ResponseCache | None = field(default_factory=ResponseCache)
     budgets: BudgetManager = field(default_factory=BudgetManager)
-    providers: dict[str, DemoProvider] = field(default_factory=default_providers)
+    price_table: PriceTable = field(default_factory=default_price_table)
+    providers: dict[str, DemoProvider] | None = None
+
+    def __post_init__(self) -> None:
+        if self.providers is None:
+            self.providers = default_providers(self.price_table.tiers)
 
     def estimate_cost_usd(self, tier_name: str, prompt: str,
                           level: Complexity) -> float:
         return cost_usd(
-            TIERS[tier_name],
+            self.price_table[tier_name],
             estimate_tokens(prompt),
             EXPECTED_OUTPUT_TOKENS[level],
         )
@@ -119,7 +125,7 @@ class Gateway:
         """
         classification = classify(prompt)
         desired = force_tier or self.routing.tier_for(classification.level)
-        if desired not in TIERS:
+        if desired not in self.price_table:
             raise ValueError(f"unknown tier {desired!r}")
         input_tokens = estimate_tokens(prompt)
 
@@ -133,13 +139,13 @@ class Gateway:
                     team=team,
                     classification=classification,
                     tier_name=entry.tier_name,
-                    model=TIERS[entry.tier_name].model,
+                    model=self.price_table[entry.tier_name].model,
                     answer=entry.answer,
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     cost_usd=0.0,
                     premium_cost_usd=cost_usd(
-                        TIERS["premium"], input_tokens, output_tokens
+                        self.price_table["premium"], input_tokens, output_tokens
                     ),
                     cached=True,
                     cache_match=lookup.match_type,
@@ -149,7 +155,7 @@ class Gateway:
         tier_name, budget_action = self._select_tier(
             team, desired, prompt, classification.level
         )
-        tier = TIERS[tier_name]
+        tier = self.price_table[tier_name]
         answer = self.providers[tier_name].respond(
             prompt,
             expected_keywords=expected_keywords,
@@ -172,7 +178,7 @@ class Gateway:
             output_tokens=output_tokens,
             cost_usd=actual_cost,
             premium_cost_usd=cost_usd(
-                TIERS["premium"], input_tokens, output_tokens
+                self.price_table["premium"], input_tokens, output_tokens
             ),
             budget_action=budget_action,
             requested_tier_name=desired,

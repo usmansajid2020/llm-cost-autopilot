@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Sequence
 
 from .budgets import BudgetManager
+from .pricing import PriceTable
 from .router import Gateway, RouteResult
 
 
@@ -217,14 +218,22 @@ def check_quality_gate(
     )
 
 
-def run_quality_eval(cases: Sequence[EvalCase] = EVAL_SET) -> QualityReport:
+def run_quality_eval(
+    cases: Sequence[EvalCase] = EVAL_SET,
+    price_table: PriceTable | None = None,
+) -> QualityReport:
     """Score routed vs always-premium answers on the evaluation set.
 
     Cache is disabled and budgets are effectively unlimited so the
     comparison isolates routing quality.
     """
-    routed_gateway = Gateway(cache=None, budgets=BudgetManager(1_000_000.0))
-    premium_gateway = Gateway(cache=None, budgets=BudgetManager(1_000_000.0))
+    kwargs = {} if price_table is None else {"price_table": price_table}
+    routed_gateway = Gateway(
+        cache=None, budgets=BudgetManager(1_000_000.0), **kwargs
+    )
+    premium_gateway = Gateway(
+        cache=None, budgets=BudgetManager(1_000_000.0), **kwargs
+    )
     results = []
     for case in cases:
         routed = routed_gateway.complete(

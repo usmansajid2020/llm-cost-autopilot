@@ -28,6 +28,9 @@ class Tier:
     output_price_per_million: float  # USD, demo pricing
     quality: float  # 0..1 simulated capability rating
     description: str
+    # Optional discounted price for cached input tokens; None means
+    # cached input is billed at the normal input price.
+    cached_input_price_per_million: float | None = None
 
 
 TIERS: dict[str, Tier] = {
@@ -66,9 +69,20 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
 
-def cost_usd(tier: Tier, input_tokens: int, output_tokens: int) -> float:
+def cost_usd(
+    tier: Tier,
+    input_tokens: int,
+    output_tokens: int,
+    cached_input_tokens: int = 0,
+) -> float:
+    cached_price = (
+        tier.cached_input_price_per_million
+        if tier.cached_input_price_per_million is not None
+        else tier.input_price_per_million
+    )
     return (
         input_tokens * tier.input_price_per_million
+        + cached_input_tokens * cached_price
         + output_tokens * tier.output_price_per_million
     ) / 1_000_000
 
@@ -126,5 +140,9 @@ class DemoProvider:
         )
 
 
-def default_providers() -> dict[str, DemoProvider]:
-    return {name: DemoProvider(tier) for name, tier in TIERS.items()}
+def default_providers(tiers: dict[str, Tier] | None = None) -> dict[str, DemoProvider]:
+    """Demo providers for the given tiers (bundled demo tiers by default)."""
+    return {
+        name: DemoProvider(tier)
+        for name, tier in (tiers or TIERS).items()
+    }

@@ -7,7 +7,11 @@ Subcommands:
             output and CI gate thresholds (--max-quality-drop,
             --min-savings) that exit non-zero when breached
   classify  show the complexity classification for one prompt
-  tiers     list model tiers and demo pricing
+  tiers     list model tiers and pricing
+  prices    show, validate, or write a price table config
+
+demo, eval, and tiers accept --prices FILE to use a configurable
+per-model price table (JSON) instead of the bundled demo pricing.
 
 All figures come from deterministic demo providers with demo pricing;
 they are simulation results, not measurements of any real model.
@@ -18,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .budgets import BudgetExceeded, BudgetManager
 from .cache import ResponseCache
@@ -28,13 +33,29 @@ from .evals import (
     run_quality_eval,
     summarise_results,
 )
-from .providers import TIERS, TIER_ORDER
+from .pricing import (
+    PriceTable,
+    PriceTableError,
+    default_price_table,
+    example_price_table_dict,
+    load_price_table,
+)
 from .router import Gateway
 
 DISCLAIMER = (
     "Note: deterministic demo providers with demo pricing; all figures "
     "are simulation results, not measurements of any real model."
 )
+
+
+def _disclaimer(table: PriceTable) -> str:
+    if table.source == "bundled demo pricing":
+        return DISCLAIMER
+    return (
+        f"Note: deterministic demo providers with prices from "
+        f"{table.source}; answers are simulated, costs use your "
+        "price table."
+    )
 
 
 def _money(value: float) -> str:
@@ -45,17 +66,72 @@ def _truncate(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 3] + "..."
 
 
-def cmd_tiers(_args: argparse.Namespace) -> int:
-    print(f"{'tier':<10} {'model':<16} {'input $/1M':>11} {'output $/1M':>12}  description")
-    for name in TIER_ORDER:
-        tier = TIERS[name]
+def _price_table(args: argparse.Namespace) -> PriceTable:
+    """Load --prices if given; argparse-style error (exit 2) if invalid."""
+    path = getattr(args, "prices", None)
+    if not path:
+        return default_price_table()
+    try:
+        return load_price_table(path)
+    except PriceTableError as error:
+        print(f"error: {error}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _print_price_table(table: PriceTable) -> None:
+    print(f"Price table: {table.source}")
+    print(
+        f"{'tier':<10} {'model':<20} {'input $/1M':>11} "
+        f"{'cached $/1M':>12} {'output $/1M':>12}  description"
+    )
+    for name in table.order:
+        tier = table[name]
+        cached = (
+            f"{tier.cached_input_price_per_million:>12.2f}"
+            if tier.cached_input_price_per_million is not None
+            else f"{'-':>12}"
+        )
         print(
-            f"{tier.name:<10} {tier.model:<16} "
-            f"{tier.input_price_per_million:>11.2f} "
+            f"{tier.name:<10} {tier.model:<20} "
+            f"{tier.input_price_per_million:>11.2f} {cached} "
             f"{tier.output_price_per_million:>12.2f}  {tier.description}"
         )
+
+
+def cmd_tiers(args: argparse.Namespace) -> int:
+    table = _price_table(args)
+    _print_price_table(table)
     print()
-    print(DISCLAIMER)
+    print(_disclaimer(table))
+    return 0
+
+
+def cmd_prices(args: argparse.Namespace) -> int:
+    if args.action == "init":
+        target = Path(args.output)
+        if target.exists() and not args.force:
+            print(
+                f"error: {target} already exists (use --force to overwrite)",
+                file=sys.stderr,
+            )
+            return 2
+        target.write_text(
+            json.dumps(example_price_table_dict(), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(f"Wrote example price table to {target}")
+        print("Edit the model names and prices, then pass it with --prices.")
+        return 0
+    # show / validate both load the table; validate is the CI-friendly
+    # spelling and prints a one-line verdict.
+    table = _price_table(args)
+    if args.action == "validate":
+        print(f"OK: {table.source} is a valid price table")
+        return 0
+    if args.format == "json":
+        print(json.dumps(table.to_dict(), indent=2))
+    else:
+        _print_price_table(table)
     return 0
 
 
@@ -69,7 +145,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
-    report = run_quality_eval()
+    table = _price_table(args)
+    report = run_quality_eval(price_table=table)
     gate = check_quality_gate(
         report,
         max_quality_drop_points=args.max_quality_drop,
@@ -80,7 +157,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(json.dumps(
             {
                 "simulation": True,
-                "note": DISCLAIMER,
+                "note": _disclaimer(table),
+                "price_table_source": table.source,
                 **report.to_dict(),
                 "gate": gate.to_dict(),
             },
@@ -103,22 +181,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if args.max_quality_drop is not None or args.min_savings is not None:
             print(f"Quality gate:     {'passed' if gate.passed else 'FAILED'}")
         print()
-        print(DISCLAIMER)
+        print(_disclaimer(table))
     for failure in gate.failures:
         print(f"Quality gate failed: {failure}", file=sys.stderr)
     return 0 if gate.passed else 1
 
 
-def cmd_demo(_args: argparse.Namespace) -> int:
+def cmd_demo(args: argparse.Namespace) -> int:
+    table = _price_table(args)
     budgets = BudgetManager(default_limit_usd=1.00)
     budgets.add_team("support", 1.00, enforcement="downgrade")
     budgets.add_team("marketing", 1.00, enforcement="downgrade")
     budgets.add_team("engineering", 1.00, enforcement="reject")
     cache = ResponseCache(similarity_threshold=0.85)
-    gateway = Gateway(cache=cache, budgets=budgets)
+    gateway = Gateway(cache=cache, budgets=budgets, price_table=table)
 
     print("llm-cost-autopilot demo workload")
-    print(DISCLAIMER)
+    print(_disclaimer(table))
     print()
     header = (
         f"{'#':>2}  {'team':<12} {'level':<9} {'tier':<9} "
@@ -171,7 +250,7 @@ def cmd_demo(_args: argparse.Namespace) -> int:
     print("Budget enforcement check (separate tiny-budget team):")
     tight = BudgetManager()
     tight.add_team("tight", limit_usd=0.001, enforcement="downgrade")
-    tight_gateway = Gateway(cache=ResponseCache(), budgets=tight)
+    tight_gateway = Gateway(cache=ResponseCache(), budgets=tight, price_table=table)
     complex_prompt = DEMO_WORKLOAD[11][1]
     downgraded = tight_gateway.complete(complex_prompt, team="tight")
     print(
@@ -188,7 +267,7 @@ def cmd_demo(_args: argparse.Namespace) -> int:
         print(f"  reject-mode request refused: {error}")
 
     print()
-    report = run_quality_eval()
+    report = run_quality_eval(price_table=table)
     print("Quality guard (built-in eval set, routed vs always-premium):")
     print(f"  routed quality:  {report.routed_quality:.1%}")
     print(f"  premium quality: {report.premium_quality:.1%}")
@@ -222,9 +301,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="Self-hosted LLM cost routing gateway core (demo providers).",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("demo", help="run the demo workload").set_defaults(
-        func=cmd_demo
-    )
+    def add_prices(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--prices", metavar="FILE",
+            help="JSON price table config (see `prices init`); "
+                 "defaults to bundled demo pricing",
+        )
+
+    demo_parser = subparsers.add_parser("demo", help="run the demo workload")
+    add_prices(demo_parser)
+    demo_parser.set_defaults(func=cmd_demo)
     eval_parser = subparsers.add_parser(
         "eval", help="run the quality guard eval"
     )
@@ -242,15 +328,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="fail (exit 1) if the cost saving versus always-premium "
              "is below PCT percent",
     )
+    add_prices(eval_parser)
     eval_parser.set_defaults(func=cmd_eval)
     classify_parser = subparsers.add_parser(
         "classify", help="classify one prompt"
     )
     classify_parser.add_argument("prompt")
     classify_parser.set_defaults(func=cmd_classify)
-    subparsers.add_parser("tiers", help="list tiers and demo pricing").set_defaults(
-        func=cmd_tiers
+    tiers_parser = subparsers.add_parser(
+        "tiers", help="list tiers and pricing"
     )
+    add_prices(tiers_parser)
+    tiers_parser.set_defaults(func=cmd_tiers)
+    prices_parser = subparsers.add_parser(
+        "prices", help="show, validate, or write a price table config"
+    )
+    prices_parser.add_argument(
+        "action", choices=("show", "validate", "init"),
+        help="show the resolved table, validate a config file, or "
+             "write an editable example config",
+    )
+    add_prices(prices_parser)
+    prices_parser.add_argument(
+        "--format", choices=("text", "json"), default="text",
+        help="output format for `prices show` (default: text)",
+    )
+    prices_parser.add_argument(
+        "--output", default="prices.json", metavar="FILE",
+        help="where `prices init` writes (default: prices.json)",
+    )
+    prices_parser.add_argument(
+        "--force", action="store_true",
+        help="let `prices init` overwrite an existing file",
+    )
+    prices_parser.set_defaults(func=cmd_prices)
     return parser
 
 
